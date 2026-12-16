@@ -92,40 +92,85 @@ export function resolve1PasswordValue(value) {
   return value;
 }
 
+/**
+ * Build a Salesforce connection.
+ *
+ * Two ways to log in, picked by which env vars are set:
+ *
+ * 1. OAuth Client Credentials (preferred). Used when SALESFORCE_CLIENT_ID and
+ *    SALESFORCE_CLIENT_SECRET are set. Needs an External Client App in Salesforce
+ *    with the Client Credentials flow on and a "Run As" user. SALESFORCE_LOGIN_URL
+ *    must be the org's My Domain URL (e.g. https://qawolf1.my.salesforce.com);
+ *    login.salesforce.com does not accept this grant.
+ *
+ * 2. SOAP login() with username + password + security token (fallback). Salesforce
+ *    is retiring this, and the org already blocks it for users without the
+ *    "Use Any API Auth" permission (see DRAGON-13811).
+ */
 export async function getSalesforceConnection() {
-  // Check if credentials are available and resolve 1Password references
-  const username = resolve1PasswordValue(process.env.SALESFORCE_EMAIL);
-  const password = resolve1PasswordValue(process.env.SALESFORCE_PASSWORD);
-  const token = resolve1PasswordValue(process.env.SALESFORCE_TOKEN);
   const loginUrlRaw = process.env.SALESFORCE_LOGIN_URL || 'https://login.salesforce.com';
   const loginUrl = resolve1PasswordValue(loginUrlRaw) || 'https://login.salesforce.com';
+  const clientId = resolve1PasswordValue(process.env.SALESFORCE_CLIENT_ID);
+  const clientSecret = resolve1PasswordValue(process.env.SALESFORCE_CLIENT_SECRET);
 
-  if (!username || !password) {
+  if (clientId && clientSecret) {
+    return connectWithClientCredentials({ loginUrl, clientId, clientSecret });
+  }
+  return connectWithSoapLogin({ loginUrl });
+}
+
+async function connectWithClientCredentials({ loginUrl, clientId, clientSecret }) {
+  if (/^https:\/\/(login|test)\.salesforce\.com\/?$/i.test(loginUrl)) {
     throw new Error(
-      'Salesforce credentials not configured. Please set SALESFORCE_EMAIL, SALESFORCE_PASSWORD, and SALESFORCE_TOKEN environment variables.',
+      'Salesforce OAuth client credentials need SALESFORCE_LOGIN_URL set to your My Domain URL ' +
+        '(e.g. https://yourorg.my.salesforce.com), not login.salesforce.com or test.salesforce.com.',
     );
   }
 
-  // Create connection with login URL (defaults to production, can be set to sandbox)
-  let conn = new jsforce.Connection({
-    loginUrl: loginUrl,
+  const conn = new jsforce.Connection({
+    oauth2: { loginUrl, clientId, clientSecret },
   });
 
   try {
-    // Combine password and token (security token is appended to password)
-    const fullPassword = password + (token || '');
+    await conn.authorize({ grant_type: 'client_credentials' });
+    return conn;
+  } catch (error) {
+    console.error('Salesforce OAuth client credentials login failed:', error.message);
+    throw new Error(
+      `Salesforce OAuth login failed: ${error.message}. Check SALESFORCE_CLIENT_ID, SALESFORCE_CLIENT_SECRET, ` +
+        'SALESFORCE_LOGIN_URL, and that the External Client App has the Client Credentials flow on with a Run As user.',
+    );
+  }
+}
 
-    await conn.login(username, fullPassword);
+async function connectWithSoapLogin({ loginUrl }) {
+  const username = resolve1PasswordValue(process.env.SALESFORCE_EMAIL);
+  const password = resolve1PasswordValue(process.env.SALESFORCE_PASSWORD);
+  const token = resolve1PasswordValue(process.env.SALESFORCE_TOKEN);
+
+  if (!username || !password) {
+    throw new Error(
+      'Salesforce credentials not configured. Set SALESFORCE_CLIENT_ID and SALESFORCE_CLIENT_SECRET (preferred), ' +
+        'or SALESFORCE_EMAIL, SALESFORCE_PASSWORD, and SALESFORCE_TOKEN.',
+    );
+  }
+
+  const conn = new jsforce.Connection({ loginUrl });
+
+  try {
+    // Security token is appended to the password for SOAP login.
+    await conn.login(username, password + (token || ''));
     return conn;
   } catch (error) {
     console.error('Salesforce login failed:', error.message);
-    console.error('Error code:', error.errorCode);
-    console.error('Full error:', error);
 
-    // Provide more helpful error messages
-    if (error.errorCode === 'INVALID_LOGIN') {
+    // jsforce 3 SOAP faults are plain Errors whose message starts with the fault code,
+    // so check the message as well as errorCode.
+    if (error.errorCode === 'INVALID_LOGIN' || /^INVALID_LOGIN\b/.test(error.message || '')) {
       throw new Error(
-        'Invalid Salesforce credentials. Please verify your email, password, and security token. Note: If your security token was reset, you need to use the new token.',
+        'Salesforce rejected the login (INVALID_LOGIN). If the credentials are correct, check Setup > Login History ' +
+          'for this user: the org now blocks SOAP login for users without the "Use Any API Auth" permission. ' +
+          'Fix by assigning that permission, or set SALESFORCE_CLIENT_ID and SALESFORCE_CLIENT_SECRET to use OAuth client credentials.',
       );
     }
 
